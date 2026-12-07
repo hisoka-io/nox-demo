@@ -7,6 +7,8 @@ import { GOV_SAFE_CREATION_TX } from "@/lib/network";
 import type { NoxClient } from "@hisoka-io/nox-client";
 
 const ARB_SEPOLIA_TX = GOV_SAFE_CREATION_TX;
+/** Blocks read at most when looking for one that holds a transaction. */
+const EMPTY_BLOCK_WALK = 5;
 const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 
 describe.skipIf(!LIVE)("Transaction lookup via the mixnet", () => {
@@ -66,10 +68,14 @@ describe.skipIf(!LIVE)("Transaction lookup via the mixnet", () => {
         it(`looks up a transaction from ${label}, with its receipt`, async (ctx) => {
           try {
             const latest = BigInt(await call<string>("eth_blockNumber", []));
-            const number = `0x${pick(latest - 2n).toString(16)}`;
-            const block = await call<{ number: string; transactions: string[] } | null>(
-              "eth_getBlockByNumber", [number, false]);
-            expect(block).not.toBeNull();
+            // Some blocks hold no transaction (common in older history): walk back
+            // to the nearest one that does.
+            let block: { number: string; transactions: string[] } | null = null;
+            for (let n = pick(latest - 2n), left = EMPTY_BLOCK_WALK; left > 0; n--, left--) {
+              block = await call<typeof block>("eth_getBlockByNumber", [`0x${n.toString(16)}`, false]);
+              expect(block).not.toBeNull();
+              if (block!.transactions.length > 0) break;
+            }
             expect(block!.transactions.length).toBeGreaterThan(0);
             const hash = block!.transactions[0];
 
