@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeAll } from "vitest";
 import { getTestClient, LIVE } from "./setup";
+import { retryUpstreamRateLimit, UpstreamThrottled } from "./upstream";
 import { CHAINS, rpcOptions } from "@/lib/chains";
 import { formatEther, hexToDecimal } from "@/lib/format";
 import { GOV_SAFE_CREATION_TX } from "@/lib/network";
 import type { NoxClient } from "@hisoka-io/nox-client";
 
 const ARB_SEPOLIA_TX = GOV_SAFE_CREATION_TX;
+const env = (globalThis as { process?: { env: Record<string, string | undefined> } }).process?.env ?? {};
 
 describe.skipIf(!LIVE)("Transaction lookup via the mixnet", () => {
   let client: NoxClient;
@@ -49,27 +51,42 @@ describe.skipIf(!LIVE)("Transaction lookup via the mixnet", () => {
   });
 
   for (const chain of CHAINS.filter((c) => c.rpcUrl)) {
-    describe(`${chain.name} (${chain.id}, ${new URL(chain.rpcUrl!).host})`, () => {
+    const host = new URL(chain.rpcUrl!).host;
+    describe(`${chain.name} (${chain.id}, ${host})`, () => {
+      // The public endpoint may rate-limit the exit. Such a call is retried with
+      // backoff, and the test is skipped by name if the limit outlasts the
+      // retries; any other error, a mixnet fault included, fails the test.
+      const call = <T>(method: string, params: unknown[]) =>
+        retryUpstreamRateLimit(() => client.rpcCall(method, params, rpcOptions(chain)) as Promise<T>);
+
       for (const [label, pick] of [
         ["a recent block", (latest: bigint) => latest],
         ["a block halfway back in the chain's history", (latest: bigint) => latest / 2n],
       ] as const) {
-        it(`looks up a transaction from ${label}, with its receipt`, async () => {
-          const latest = BigInt((await client.rpcCall("eth_blockNumber", [], rpcOptions(chain))) as string);
-          const number = `0x${pick(latest - 2n).toString(16)}`;
-          const block = (await client.rpcCall("eth_getBlockByNumber", [number, false], rpcOptions(chain))) as
-            { number: string; transactions: string[] } | null;
-          expect(block).not.toBeNull();
-          expect(block!.transactions.length).toBeGreaterThan(0);
-          const hash = block!.transactions[0];
+        it(`looks up a transaction from ${label}, with its receipt`, async (ctx) => {
+          try {
+            const latest = BigInt(await call<string>("eth_blockNumber", []));
+            const number = `0x${pick(latest - 2n).toString(16)}`;
+            const block = await call<{ number: string; transactions: string[] } | null>(
+              "eth_getBlockByNumber", [number, false]);
+            expect(block).not.toBeNull();
+            expect(block!.transactions.length).toBeGreaterThan(0);
+            const hash = block!.transactions[0];
 
-          const [tx, receipt] = await Promise.all([
-            client.rpcCall("eth_getTransactionByHash", [hash], rpcOptions(chain)) as Promise<Record<string, string> | null>,
-            client.rpcCall("eth_getTransactionReceipt", [hash], rpcOptions(chain)) as Promise<Record<string, string> | null>,
-          ]);
-          expect(tx!.hash.toLowerCase()).toBe(hash.toLowerCase());
-          expect(tx!.blockNumber).toBe(block!.number);
-          expect(["0x0", "0x1"]).toContain(receipt!.status);
+            const [tx, receipt] = await Promise.all([
+              call<Record<string, string> | null>("eth_getTransactionByHash", [hash]),
+              call<Record<string, string> | null>("eth_getTransactionReceipt", [hash]),
+            ]);
+            expect(tx!.hash.toLowerCase()).toBe(hash.toLowerCase());
+            expect(tx!.blockNumber).toBe(block!.number);
+            expect(["0x0", "0x1"]).toContain(receipt!.status);
+          } catch (err) {
+            if (!(err instanceof UpstreamThrottled)) throw err;
+            const note = `${host} ${err.message}`;
+            // A workflow warning, so a skipped lookup shows on the run's summary page.
+            if (env.GITHUB_ACTIONS === "true") console.warn(`::warning title=Upstream rate limit::${note}`);
+            ctx.skip(note);
+          }
         });
       }
     });
